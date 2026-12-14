@@ -166,6 +166,48 @@ fn test_cpuid_exit_basic() {
     assert!(ctx.gprs().rax > 0);
 }
 
+/// Runs CPUID(`leaf`, `subleaf`) through the exit handler.
+fn guest_cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let mut ctx = MockVmContext::new();
+    ctx.set_exit_reason(ExitReason::Cpuid);
+    ctx.set_exit_qualification(0);
+    ctx.set_guest_rip(0x1000);
+    ctx.set_instruction_len(2);
+    ctx.gprs_mut().rax = u64::from(leaf);
+    ctx.gprs_mut().rcx = u64::from(subleaf);
+
+    let result = handle_exit(&mut ctx, &MockKernel, &mut MockFrameAllocator::new());
+    assert_eq!(result, ExitHandlerResult::Continue);
+
+    let gprs = ctx.gprs();
+    (
+        gprs.rax as u32,
+        gprs.rbx as u32,
+        gprs.rcx as u32,
+        gprs.rdx as u32,
+    )
+}
+
+#[test]
+fn test_cpuid_extended_topology_one_processor() {
+    for leaf in [0xB, 0x1F] {
+        // Logical processor and core domains of one processor each, shift 0,
+        // x2APIC ID 0 (SDM Vol. 1, Table 21-31).
+        assert_eq!(
+            guest_cpuid(leaf, 0),
+            (0, 1, 0x100, 0),
+            "leaf {leaf:#x} logical processor"
+        );
+        assert_eq!(
+            guest_cpuid(leaf, 1),
+            (0, 1, 0x201, 0),
+            "leaf {leaf:#x} core"
+        );
+        // Then the invalid domain that ends the enumeration.
+        assert_eq!(guest_cpuid(leaf, 2), (0, 0, 2, 0), "leaf {leaf:#x} end");
+    }
+}
+
 #[test]
 fn test_cpuid_leaf_1_feature_flags() {
     let mut ctx = MockVmContext::new();
