@@ -32,6 +32,10 @@ const fn ioctl_ior(ty: u8, nr: u8, size: usize) -> u64 {
 }
 
 /// Encode an ioctl number for writing data (_IOW).
+const fn ioctl_io(ty: u8, nr: u8) -> u64 {
+    ((ty as u64) << IOC_TYPESHIFT) | ((nr as u64) << IOC_NRSHIFT)
+}
+
 const fn ioctl_iow(ty: u8, nr: u8, size: usize) -> u64 {
     ((IOC_WRITE) << IOC_DIRSHIFT)
         | ((ty as u64) << IOC_TYPESHIFT)
@@ -111,6 +115,9 @@ pub(crate) const BEDROCK_VM_GET_RANDOM_REQUEST: u64 =
 // _IOW('B', 15, RandomBytes) - stage the reply bytes for the pending request.
 pub(crate) const BEDROCK_VM_SET_RANDOM_BYTES: u64 =
     ioctl_iow(BEDROCK_IOC_MAGIC, 15, size_of::<RandomBytes>());
+
+/// Rewind a forked VM to its parent's state, keeping the pages it has copied.
+pub(crate) const BEDROCK_VM_RESET: u64 = ioctl_io(BEDROCK_IOC_MAGIC, 16);
 
 // Device ioctls (on /dev/bedrock)
 // _IOW('B', 1, u64) - takes parent VM ID as argument
