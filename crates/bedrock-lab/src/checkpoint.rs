@@ -271,12 +271,59 @@ impl Checkpoint {
         self.branch_inner(Some(Box::new(source)), true)
     }
 
+    /// Like [`branch`](Self::branch), but reuses `branch`'s VM instead of
+    /// forking a new one. The VM is rewound to this checkpoint and keeps the
+    /// pages it has copied, so a run that writes the same memory as the last
+    /// one skips most copy-on-write faults. `branch` must have been forked
+    /// from this checkpoint, by any of its branch methods. The VM also gets
+    /// back this checkpoint's RNG mode, whatever source `branch` had.
+    ///
+    /// Exit records' memory hashes cover every page the VM has copied, so
+    /// they differ from a fresh fork's.
+    pub fn rebranch(&self, branch: Branch) -> Result<Branch> {
+        let input_source = self.inner.input_source.as_ref().map(|s| s.clone_box());
+        self.rebranch_inner(branch, input_source, false)
+    }
+
+    /// Like [`branch_with_input_source`](Self::branch_with_input_source), but
+    /// reuses `branch`'s VM as [`rebranch`](Self::rebranch) does.
+    pub fn rebranch_with_input_source<S: InputSource + 'static>(
+        &self,
+        branch: Branch,
+        source: S,
+    ) -> Result<Branch> {
+        self.rebranch_inner(branch, Some(Box::new(source)), true)
+    }
+
+    fn rebranch_inner(
+        &self,
+        branch: Branch,
+        input_source: Option<Box<dyn InputSource>>,
+        force_exit_to_userspace: bool,
+    ) -> Result<Branch> {
+        if !Arc::ptr_eq(&branch.origin().inner, &self.inner) {
+            return Err(LabError::ForeignBranch);
+        }
+        let mut vm = branch.into_vm();
+        vm.reset()?;
+        self.branch_from_vm(vm, input_source, force_exit_to_userspace)
+    }
+
     fn branch_inner(
         &self,
         input_source: Option<Box<dyn InputSource>>,
         force_exit_to_userspace: bool,
     ) -> Result<Branch> {
         let child_vm = self.inner.vm.fork()?;
+        self.branch_from_vm(child_vm, input_source, force_exit_to_userspace)
+    }
+
+    fn branch_from_vm(
+        &self,
+        child_vm: Vm,
+        input_source: Option<Box<dyn InputSource>>,
+        force_exit_to_userspace: bool,
+    ) -> Result<Branch> {
         if force_exit_to_userspace {
             child_vm.set_rdrand_config(&RdrandConfig::exit_to_userspace())?;
         }
