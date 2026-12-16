@@ -16,6 +16,10 @@ const PAGE_SIZE: usize = 4096;
 /// before a reset falls back to copying back every page.
 pub(super) const HOST_WRITE_LOG_CAPACITY: usize = 512;
 
+/// Pages a VM may newly copy between resets before a reset rebuilds its list
+/// of held pages from scratch.
+pub(super) const NEW_PAGE_LOG_CAPACITY: usize = 4096;
+
 /// IA32_VMX_EPT_VPID_CAP bit 21: EPT accessed and dirty flags supported.
 const EPT_VPID_CAP_ACCESSED_DIRTY: u64 = 1 << 21;
 
@@ -32,8 +36,20 @@ pub enum ForkedVmError<E> {
     VmState(VmStateError<E>),
     /// A reset named a VM that is not this fork's parent.
     NotParent,
-    /// Allocating the log of hypervisor writes failed.
-    HostWriteLogAlloc,
+    /// Allocating a reset's page lists failed.
+    LogAlloc,
+}
+
+/// A page a forked VM holds its own copy of, with what a reset needs to check
+/// and restore it without walking the EPT or the parent chain.
+#[derive(Clone, Copy)]
+struct HeldPage {
+    /// The page's EPT leaf entry, in a table frame this VM owns.
+    leaf: *mut EptEntry,
+    /// This VM's copy.
+    page: *mut u8,
+    /// The parent's page, which stays put while this VM exists.
+    parent: *const u8,
 }
 
 /// A forked VM using copy-on-write memory.
@@ -65,6 +81,13 @@ pub struct ForkedVm<V: VirtualMachineControlStructure, P: Page, I: InstructionCo
     host_writes: HeapVec<u64>,
     /// `host_writes` filled up: the next reset copies back every page.
     host_writes_overflowed: bool,
+
+    /// Every page in `cow_pages` as of the last reset, so a reset scans a list.
+    held: HeapVec<HeldPage>,
+    /// Pages copied since the last reset, for it to add to `held`.
+    new_pages: HeapVec<u64>,
+    /// `new_pages` filled up: the next reset rebuilds `held` from `cow_pages`.
+    new_pages_overflowed: bool,
 }
 
 // SAFETY: ForkedVm can be sent between threads. The parent pointer is
@@ -186,7 +209,7 @@ impl<V: VirtualMachineControlStructure, P: Page, I: InstructionCounter> ForkedVm
             core::ptr::copy_nonoverlapping(parent_page, new_page_virt, PAGE_SIZE);
         }
 
-        if self.cow_pages.insert(page_gpa, new_page).is_err() {
+        if self.insert_cow_page(page_gpa, new_page).is_err() {
             log_err!("pre_cow_page: failed to insert page into COW map\n");
             return;
         }
@@ -259,8 +282,12 @@ impl<V: VirtualMachineControlStructure, P: Page, I: InstructionCounter> ForkedVm
             children_count: AtomicUsize::new(0),
             reset_failed: false,
             host_writes: heap_vec_with_capacity(HOST_WRITE_LOG_CAPACITY)
-                .map_err(|_| ForkedVmError::HostWriteLogAlloc)?,
+                .map_err(|_| ForkedVmError::LogAlloc)?,
             host_writes_overflowed: false,
+            held: heap_vec_with_capacity(0).map_err(|_| ForkedVmError::LogAlloc)?,
+            new_pages: heap_vec_with_capacity(NEW_PAGE_LOG_CAPACITY)
+                .map_err(|_| ForkedVmError::LogAlloc)?,
+            new_pages_overflowed: false,
         };
 
         // Feedback buffers are COW'd lazily via handle_cow_fault, or eagerly by
@@ -320,21 +347,41 @@ impl<V: VirtualMachineControlStructure, P: Page, I: InstructionCounter> ForkedVm
         }
         self.reset_failed = true;
 
-        let dirty_flags = self.state.ept.accessed_dirty_enabled();
-        let copy_all = !dirty_flags || self.host_writes_overflowed;
-        for (gpa, page) in self.cow_pages.iter() {
-            let mut dirty = copy_all;
-            if dirty_flags {
-                let Some(entry) = self.state.ept.leaf_mut(allocator, gpa) else {
+        if self.new_pages_overflowed {
+            self.held.clear();
+            for (gpa, page) in self.cow_pages.iter() {
+                let held =
+                    Self::held_page(&mut self.state.ept, &*allocator, self.parent, gpa, page)?;
+                heap_vec_push(&mut self.held, held).map_err(|_| ForkedVmError::LogAlloc)?;
+            }
+        } else {
+            for &gpa in self.new_pages.iter() {
+                let gpa = GuestPhysAddr::new(gpa);
+                let Some(page) = <CowPageMap<P>>::get(&self.cow_pages, gpa) else {
                     return Err(ForkedVmError::NotParent);
                 };
-                dirty |= entry.is_dirty();
-                // The new state's INVEPT drops cached translations that
-                // already hold the flag, so the next write sets it again.
-                entry.clear_accessed_dirty();
+                let held =
+                    Self::held_page(&mut self.state.ept, &*allocator, self.parent, gpa, page)?;
+                heap_vec_push(&mut self.held, held).map_err(|_| ForkedVmError::LogAlloc)?;
             }
+        }
+        self.new_pages.clear();
+        self.new_pages_overflowed = false;
+
+        let dirty_flags = self.state.ept.accessed_dirty_enabled();
+        let copy_all = !dirty_flags || self.host_writes_overflowed;
+        for held in self.held.iter() {
+            // SAFETY: `leaf` points into an EPT table frame this VM owns, and
+            // nothing else touches the table while the VM isn't running.
+            let entry = unsafe { &mut *held.leaf };
+            let dirty = copy_all || (dirty_flags && entry.is_dirty());
+            // The new state's INVEPT drops cached translations that already
+            // hold the flag, so the next write sets it again.
+            entry.clear_accessed_dirty();
             if dirty {
-                self.copy_back(gpa, page)?;
+                // SAFETY: both point to PAGE_SIZE pages that outlive this VM's
+                // run (see HeldPage) and do not overlap.
+                unsafe { core::ptr::copy_nonoverlapping(held.parent, held.page, PAGE_SIZE) };
             }
         }
         if !copy_all {
@@ -388,6 +435,41 @@ impl<V: VirtualMachineControlStructure, P: Page, I: InstructionCounter> ForkedVm
         deallocate_vpid(old_vpid);
 
         self.reset_failed = false;
+        Ok(())
+    }
+
+    /// What a reset needs for `page`, this VM's copy of the page at `gpa`.
+    fn held_page<A: FrameAllocator, E>(
+        ept: &mut EptPageTable<V::P>,
+        allocator: &A,
+        parent: *const dyn ParentVm,
+        gpa: GuestPhysAddr,
+        page: &P,
+    ) -> Result<HeldPage, ForkedVmError<E>> {
+        let Some(leaf) = ept.leaf_mut(allocator, gpa) else {
+            return Err(ForkedVmError::NotParent);
+        };
+        // SAFETY: the parent outlives this VM (enforced by children_count).
+        let Some(parent_page) = (unsafe { (*parent).read_page(gpa) }) else {
+            return Err(ForkedVmError::NotParent);
+        };
+        Ok(HeldPage {
+            leaf: core::ptr::from_mut(leaf),
+            page: Page::virtual_address(page).as_u64() as *mut u8,
+            parent: parent_page,
+        })
+    }
+
+    /// Add a page this VM copied, logging it for the next reset's list.
+    fn insert_cow_page(&mut self, page_gpa: GuestPhysAddr, page: P) -> Result<(), CowInsertError> {
+        self.cow_pages.insert(page_gpa, page)?;
+        // Within capacity, so the push never allocates (the caller may be in
+        // atomic context).
+        if self.new_pages.len() < self.new_pages.capacity() {
+            let _ = heap_vec_push(&mut self.new_pages, page_gpa.as_u64());
+        } else {
+            self.new_pages_overflowed = true;
+        }
         Ok(())
     }
 
@@ -613,7 +695,7 @@ impl<V: VirtualMachineControlStructure, P: Page, I: InstructionCounter> VmContex
             core::ptr::copy_nonoverlapping(parent_page, new_page_virt, PAGE_SIZE);
         }
 
-        if self.cow_pages.insert(page_gpa, new_page).is_err() {
+        if self.insert_cow_page(page_gpa, new_page).is_err() {
             log_err!("COW: Failed to insert page into COW map\n");
             return None;
         }
@@ -702,7 +784,7 @@ impl<V: VirtualMachineControlStructure, P: Page, I: InstructionCounter> VmContex
                 core::ptr::copy_nonoverlapping(parent_page, new_page_virt, PAGE_SIZE);
             }
 
-            if self.cow_pages.insert(page_gpa, new_page).is_err() {
+            if self.insert_cow_page(page_gpa, new_page).is_err() {
                 log_err!("cow_feedback_buffer_for_mapping: failed to insert page into COW map\n");
                 continue;
             }

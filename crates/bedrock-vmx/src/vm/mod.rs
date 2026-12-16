@@ -577,6 +577,95 @@ mod tests {
         .expect("Reset should succeed");
     }
 
+    /// Stand in for the guest writing `gpa`: change the fork's copy and set
+    /// the page's EPT dirty flag, as the processor would.
+    fn guest_write(
+        vm: &mut ForkedVm<MockVmcs, MockPage, NullInstructionCounter>,
+        allocator: &MockFrameAllocator,
+        gpa: u64,
+    ) {
+        write_unseen(vm, gpa);
+        let entry = vm
+            .state
+            .ept
+            .leaf_mut(allocator, GuestPhysAddr::new(gpa))
+            .unwrap();
+        // SAFETY: EptEntry is a transparent u64; bit 9 is the dirty flag.
+        unsafe { *core::ptr::from_mut(entry).cast::<u64>() |= 1 << 9 };
+    }
+
+    #[test]
+    fn test_forkedvm_reset_scans_pages_copied_since_the_last_reset() {
+        let (root, mut allocator) = root_with_two_pages();
+        let mut forked = ForkedVm::<MockVmcs, MockPage, NullInstructionCounter>::new(
+            &root,
+            &MockMachine,
+            &mut allocator,
+            0xDEAD_BEEF_0000,
+            NullInstructionCounter,
+        )
+        .expect("ForkedVm creation should succeed");
+        forked
+            .handle_cow_fault(GuestPhysAddr::new(0x1000), &mut allocator)
+            .expect("COW fault should succeed");
+        forked.state.ept.enable_accessed_dirty();
+        reset(&mut forked, &root, &mut allocator);
+
+        forked
+            .handle_cow_fault(GuestPhysAddr::new(0x2000), &mut allocator)
+            .expect("COW fault should succeed");
+        guest_write(&mut forked, &allocator, 0x2000);
+        write_unseen(&forked, 0x1000);
+        reset(&mut forked, &root, &mut allocator);
+
+        assert_eq!(read4(&forked, 0x2000), [0x11; 4]);
+        // Clean and unlogged, so a dirty-only reset leaves it.
+        assert_eq!(read4(&forked, 0x1000)[0], 0x33);
+    }
+
+    #[test]
+    fn test_forkedvm_reset_rebuilds_its_page_list_after_the_new_page_log_overflows() {
+        let pages = forked::NEW_PAGE_LOG_CAPACITY + 2;
+        let mut allocator = MockFrameAllocator::new();
+        let root = RootVm::<MockVmcs, MockGuestMemory, NullInstructionCounter>::new(
+            MockVmcs::new(),
+            MockGuestMemory::new(pages * 4096),
+            &MockMachine,
+            &mut allocator,
+            0xDEAD_BEEF_0000,
+            NullInstructionCounter,
+            DEFAULT_TSC_FREQUENCY,
+        )
+        .expect("RootVm creation should succeed");
+        let mut forked = ForkedVm::<MockVmcs, MockPage, NullInstructionCounter>::new(
+            &root,
+            &MockMachine,
+            &mut allocator,
+            0xDEAD_BEEF_0000,
+            NullInstructionCounter,
+        )
+        .expect("ForkedVm creation should succeed");
+        forked.state.ept.enable_accessed_dirty();
+        for page in 0..pages as u64 {
+            forked
+                .handle_cow_fault(GuestPhysAddr::new(page * 4096), &mut allocator)
+                .expect("COW fault should succeed");
+        }
+        let first = 0;
+        let last = (pages as u64 - 1) * 4096;
+        guest_write(&mut forked, &allocator, first);
+        guest_write(&mut forked, &allocator, last);
+
+        reset(&mut forked, &root, &mut allocator);
+        assert_eq!(read4(&forked, first), [0; 4]);
+        assert_eq!(read4(&forked, last), [0; 4]);
+
+        // The rebuilt list still covers every page.
+        guest_write(&mut forked, &allocator, last);
+        reset(&mut forked, &root, &mut allocator);
+        assert_eq!(read4(&forked, last), [0; 4]);
+    }
+
     #[test]
     fn test_forkedvm_host_write_log_holds_each_page_once() {
         let (root, mut allocator) = root_with_two_pages();
