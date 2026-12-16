@@ -477,6 +477,12 @@ impl Branch {
         self.input_server.capacity(vm).map_err(LabError::from)
     }
 
+    /// Exit counts and host cycles spent handling them since this branch's VM
+    /// was forked or last rebranched.
+    pub fn exit_stats(&self) -> Result<bedrock_vm::ExitStats> {
+        Ok(self.vm().get_exit_stats()?)
+    }
+
     /// Every distinct registered feedback-buffer id, in order of first slot.
     /// Issues one ioctl per slot.
     pub fn feedback_buffer_ids(&self) -> Result<Vec<Vec<u8>>> {
