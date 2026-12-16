@@ -48,6 +48,8 @@ pub struct EptEntry(u64);
 impl EptEntry {
     /// Mask for the physical address in the entry (bits 51:12).
     const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    const ACCESSED: u64 = 1 << 8;
+    const DIRTY: u64 = 1 << 9;
 
     /// Create an EPT entry pointing to the next level page table.
     pub fn table_entry(addr: HostPhysAddr, perms: EptPermissions) -> Self {
@@ -80,5 +82,16 @@ impl EptEntry {
 
     pub const fn raw(&self) -> u64 {
         self.0
+    }
+
+    /// Whether the processor set this leaf's dirty flag (bit 9) since it was
+    /// last cleared. Only maintained while the EPTP enables A/D flags.
+    pub const fn is_dirty(&self) -> bool {
+        self.0 & Self::DIRTY != 0
+    }
+
+    /// Clear the accessed (bit 8) and dirty (bit 9) flags.
+    pub fn clear_accessed_dirty(&mut self) {
+        self.0 &= !(Self::ACCESSED | Self::DIRTY);
     }
 }
