@@ -11,16 +11,20 @@
 //! ```
 //!
 //! Each of its testcases writes `--dirty-pages` pages of a `--working-set-pages`
-//! working set, and the testcases cycle through `--variants` page sets. To
-//! measure a real harness that uses `HYPERCALL_FUZZ_NEXT_INPUT`, pass its
-//! initramfs, `--cmdline` and `--inputs <dir>` instead.
+//! working set, and the testcases come from `--variants` page sets. The
+//! `--*-every` options mix in testcases that fail, time out or shut the guest
+//! down. To measure a real harness that uses `HYPERCALL_FUZZ_NEXT_INPUT`, pass
+//! its initramfs, `--cmdline` and `--inputs <dir>` instead.
 //!
-//! Both strategies run the same testcases from the same checkpoint. The report
-//! gives execs/s, where each testcase's wall time went, and the VM exits a
-//! reused fork is meant to avoid. Outcomes, instruction counts and feedback
-//! buffers must match across strategies, or the run fails.
+//! Testcases run in a shuffled order, so a reused fork starts from many
+//! different predecessors. A testcase must give the same outcome, instruction
+//! count and feedback buffers wherever it runs, or the run fails. The first
+//! `--warmup` testcases of each strategy are reported apart: they take the
+//! fork's first copy-on-write faults, and the first reset copies every page
+//! back. To measure contention, run several copies under `taskset`.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -35,7 +39,14 @@ use bedrock_vm::fuzz_input::FUZZ_INPUT_BUFFER_ID;
 use bedrock_vm::{load_kernel, ExitKind, ExitStats, LinuxBootConfig, VmBuilder};
 use clap::{Parser, ValueEnum};
 
+type BoxError = Box<dyn Error>;
+
 const BOOT_RNG_SEED: u64 = 0xbed0_0001;
+
+/// guest/fork-bench.c's testcase flags.
+const FLAG_FAIL: u32 = 1;
+const FLAG_SPIN: u32 = 2;
+const FLAG_SHUTDOWN: u32 = 4;
 
 #[derive(Parser)]
 struct Args {
@@ -51,10 +62,10 @@ struct Args {
         default_value = "console=ttyS0 nopti nokaslr mitigations=off audit=0"
     )]
     cmdline: String,
-    #[arg(long, default_value_t = 1024)]
+    /// Guest memory. Fork cost grows with it, so match the fuzzer's.
+    #[arg(long, default_value_t = 4096)]
     memory_mb: usize,
-    /// Testcase files to cycle through instead of generating them for the
-    /// bundled guest.
+    /// Testcase files to run instead of generating them for the bundled guest.
     #[arg(long)]
     inputs: Option<PathBuf>,
     /// Bundled guest: pages the checkpoint holds that testcases may write.
@@ -63,21 +74,36 @@ struct Args {
     /// Bundled guest: pages each testcase writes.
     #[arg(long, default_value_t = 2048)]
     dirty_pages: u32,
-    /// Bundled guest: distinct page sets the testcases cycle through. With 1,
-    /// every testcase writes the same pages.
+    /// Bundled guest: distinct testcases. With 1, every testcase writes the
+    /// same pages.
     #[arg(long, default_value_t = 64)]
     variants: u64,
-    /// Testcases each strategy runs.
+    /// Bundled guest: every Nth variant reports a failure (0: none).
+    #[arg(long, default_value_t = 0)]
+    fail_every: u64,
+    /// Bundled guest: every Nth variant spins until its deadline (0: none).
+    #[arg(long, default_value_t = 0)]
+    spin_every: u64,
+    /// Bundled guest: every Nth variant shuts the guest down (0: none).
+    #[arg(long, default_value_t = 0)]
+    shutdown_every: u64,
+    /// Testcases each strategy runs, warm-up included.
     #[arg(long, default_value_t = 1000)]
     execs: usize,
-    /// Virtual-time budget per testcase.
-    #[arg(long, default_value_t = 1000)]
-    timeout_ms: u64,
+    /// Testcases per strategy reported apart as warm-up.
+    #[arg(long, default_value_t = 50)]
+    warmup: usize,
+    /// Virtual-time budget per testcase [default: 100, or 1000 with --inputs].
+    #[arg(long)]
+    timeout_ms: Option<u64>,
     /// Virtual-time budget for boot and setup up to the first testcase.
     #[arg(long, default_value_t = 600)]
     setup_timeout_secs: u64,
     #[arg(long, value_enum, default_value_t = Strategies::Both)]
     strategies: Strategies,
+    /// Seed for the testcase order.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
     /// Print the guest's serial console.
     #[arg(long)]
     console: bool,
@@ -90,7 +116,7 @@ enum Strategies {
     Rebranch,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Strategy {
     /// [`Checkpoint::branch`] per testcase, dropping the branch after.
     Fork,
@@ -119,40 +145,52 @@ impl EventSink for Console {
     }
 }
 
-/// The guest checkpointed at its first `HYPERCALL_FUZZ_NEXT_INPUT`.
+/// A guest checkpointed at its first `HYPERCALL_FUZZ_NEXT_INPUT`.
 struct Target {
     checkpoint: Checkpoint,
     /// Feedback buffers registered by then, other than the input buffer.
     feedback_ids: Vec<Vec<u8>>,
 }
 
-/// What a testcase did; equal across strategies when reuse is exact.
-#[derive(PartialEq, Debug)]
+/// What a testcase did; the same wherever it runs when reuse is exact.
+#[derive(Clone, PartialEq, Debug)]
 struct Observed {
     outcome: String,
     end: u64,
     feedback_hash: u64,
 }
 
-/// Wall time per phase and exit stats, summed over a strategy's testcases.
-#[derive(Default)]
-struct Totals {
+/// One testcase run.
+struct Sample {
+    input: usize,
+    observed: Observed,
+    /// Forking, or for rebranch resetting the previous testcase's VM.
     branch: Duration,
     run: Duration,
     feedback: Duration,
     teardown: Duration,
-    wall: Duration,
     exits: ExitStats,
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+impl Sample {
+    fn total(&self) -> Duration {
+        self.branch + self.run + self.feedback + self.teardown
+    }
+}
+
+fn main() -> Result<(), BoxError> {
     let args = Args::parse();
+    if args.warmup >= args.execs {
+        return Err("--warmup must be below --execs".into());
+    }
     let inputs = testcases(&args)?;
+    let host_hz = host_tsc_hz();
     let target = boot(&args)?;
     println!(
-        "checkpoint at {:.3}s virtual, {} testcases per strategy over {} inputs",
+        "checkpoint at {:.3}s virtual; {} testcases per strategy ({} warm-up) over {} inputs",
         target.checkpoint.time().as_secs_f64(),
         args.execs,
+        args.warmup,
         inputs.len()
     );
 
@@ -161,45 +199,54 @@ fn main() -> Result<(), Box<dyn Error>> {
         Strategies::Fork => &[Strategy::Fork],
         Strategies::Rebranch => &[Strategy::Rebranch],
     };
-    let host_hz = host_tsc_hz();
-    let mut runs = Vec::new();
+    let order = order(&args, inputs.len());
+    let mut execs_per_sec = Vec::new();
+    let mut expected: HashMap<usize, (Observed, String)> = HashMap::new();
+    let mut mismatches = Vec::new();
     for &strategy in strategies {
-        let (totals, results) = run(&target, strategy, &inputs, &args)?;
-        report(strategy, &totals, args.execs, host_hz);
-        runs.push((strategy, totals, results));
+        let (samples, steady_wall) = run(&target, strategy, &order, &inputs, &args)?;
+        execs_per_sec.push(report(
+            strategy,
+            &samples,
+            steady_wall,
+            args.warmup,
+            host_hz,
+        ));
+        for (position, sample) in samples.iter().enumerate() {
+            let here = format!("{} #{position}", strategy.name());
+            match expected.get(&sample.input) {
+                None => {
+                    expected.insert(sample.input, (sample.observed.clone(), here));
+                }
+                Some((first, there)) if *first != sample.observed => mismatches.push(format!(
+                    "input {}: {there} gave {first:?}, {here} gave {:?}",
+                    sample.input, sample.observed
+                )),
+                Some(_) => {}
+            }
+        }
     }
 
-    if let [(_, fork, fork_results), (_, rebranch, rebranch_results)] = runs.as_slice() {
-        // Checked first: a diverged testcase may end early, which would
-        // inflate the speedup.
-        let mismatches: Vec<usize> = (0..fork_results.len())
-            .filter(|&i| fork_results[i] != rebranch_results[i])
-            .collect();
-        if let Some(&first) = mismatches.first() {
-            return Err(format!(
-                "{} of {} testcases differ between strategies; first, #{first}: fork {:?}, rebranch {:?}",
-                mismatches.len(),
-                fork_results.len(),
-                fork_results[first],
-                rebranch_results[first]
-            )
-            .into());
-        }
-        println!(
-            "all {} testcases matched in outcome, instruction count and feedback",
-            fork_results.len()
-        );
+    // Checked before the speedup: a diverged testcase may end early.
+    if let Some(first) = mismatches.first() {
+        return Err(format!(
+            "{} testcase runs differ from the first run of their input; first: {first}",
+            mismatches.len()
+        )
+        .into());
+    }
+    println!("every run of each input matched in outcome, instruction count and feedback");
+    if let [fork, rebranch] = execs_per_sec[..] {
         println!(
             "rebranch runs {:.2}x as many testcases per second as fork",
-            fork.wall.as_secs_f64() / rebranch.wall.as_secs_f64()
+            rebranch / fork
         );
     }
     Ok(())
 }
 
-/// `--inputs`' files, or one testcase per variant for the bundled guest: a
-/// u64 seed choosing the pages and a u32 page count.
-fn testcases(args: &Args) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
+/// `--inputs`' files, or the bundled guest's variants.
+fn testcases(args: &Args) -> Result<Vec<Vec<u8>>, BoxError> {
     if let Some(dir) = &args.inputs {
         let mut paths: Vec<_> = fs::read_dir(dir)?
             .map(|entry| entry.map(|e| e.path()))
@@ -211,18 +258,44 @@ fn testcases(args: &Args) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
         }
         return Ok(paths.iter().map(fs::read).collect::<Result<_, _>>()?);
     }
-    Ok((1..=args.variants)
+    Ok((0..args.variants)
         .map(|variant| {
-            let seed = variant.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let every = |n: u64| n != 0 && variant % n == n - 1;
+            let mut flags = 0;
+            for (n, flag) in [
+                (args.fail_every, FLAG_FAIL),
+                (args.spin_every, FLAG_SPIN),
+                (args.shutdown_every, FLAG_SHUTDOWN),
+            ] {
+                if every(n) {
+                    flags |= flag;
+                }
+            }
+            let seed = (variant + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut input = seed.to_le_bytes().to_vec();
-            input.extend_from_slice(&args.dirty_pages.to_le_bytes());
+            for field in [args.dirty_pages, flags] {
+                input.extend_from_slice(&field.to_le_bytes());
+            }
             input
         })
         .collect())
 }
 
+/// Input indices: each input equally often, shuffled.
+fn order(args: &Args, inputs: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..args.execs).map(|i| i % inputs).collect();
+    let mut state = args.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    for i in (1..order.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        order.swap(i, (state % (i as u64 + 1)) as usize);
+    }
+    order
+}
+
 /// Boots the guest and runs it to its first `HYPERCALL_FUZZ_NEXT_INPUT`.
-fn boot(args: &Args) -> Result<Target, Box<dyn Error>> {
+fn boot(args: &Args) -> Result<Target, BoxError> {
     let kernel = fs::read(&args.vmlinux)?;
     let initramfs = fs::read(&args.initramfs)?;
     let mut cmdline = args.cmdline.clone();
@@ -270,21 +343,28 @@ fn boot(args: &Args) -> Result<Target, Box<dyn Error>> {
     })
 }
 
-/// Runs `args.execs` testcases, cycling through `inputs`.
+/// Runs the testcases `order` names, returning each one's sample and the wall
+/// time of those after the warm-up.
 fn run(
     target: &Target,
     strategy: Strategy,
+    order: &[usize],
     inputs: &[Vec<u8>],
     args: &Args,
-) -> Result<(Totals, Vec<Observed>), Box<dyn Error>> {
+) -> Result<(Vec<Sample>, Duration), BoxError> {
     let checkpoint = &target.checkpoint;
+    let timeout_ms = args
+        .timeout_ms
+        .unwrap_or(if args.inputs.is_some() { 1000 } else { 100 });
     let deadline =
-        checkpoint.time() + VirtDuration::from_millis(args.timeout_ms, checkpoint.tsc_frequency());
-    let mut totals = Totals::default();
-    let mut results = Vec::with_capacity(args.execs);
+        checkpoint.time() + VirtDuration::from_millis(timeout_ms, checkpoint.tsc_frequency());
+    let mut samples = Vec::with_capacity(order.len());
     let mut previous: Option<Branch> = None;
-    let start = Instant::now();
-    for input in inputs.iter().cycle().take(args.execs) {
+    let mut steady_start = Instant::now();
+    for (position, &input) in order.iter().enumerate() {
+        if position == args.warmup {
+            steady_start = Instant::now();
+        }
         let t0 = Instant::now();
         let mut branch = match (strategy, previous.take()) {
             (Strategy::Rebranch, Some(branch)) => checkpoint.rebranch(branch)?,
@@ -292,7 +372,7 @@ fn run(
         };
 
         let t1 = Instant::now();
-        branch.serve_fuzz_input(input)?;
+        branch.serve_fuzz_input(&inputs[input])?;
         let (end, outcome) = branch.run_until(deadline)?;
         let outcome = match outcome {
             RunOutcome::Yielded {
@@ -318,72 +398,87 @@ fn run(
         }
         let t5 = Instant::now();
 
-        totals.branch += t1 - t0;
-        totals.run += t2 - t1;
-        totals.feedback += t3 - t2;
-        totals.teardown += t5 - t4;
-        add_exits(&mut totals.exits, &exits);
-        results.push(Observed {
-            outcome,
-            end: end.instructions(),
-            feedback_hash: hasher.finish(),
+        samples.push(Sample {
+            input,
+            observed: Observed {
+                outcome,
+                end: end.instructions(),
+                feedback_hash: hasher.finish(),
+            },
+            branch: t1 - t0,
+            run: t2 - t1,
+            feedback: t3 - t2,
+            teardown: t5 - t4,
+            exits,
         });
     }
-    // Exit-stat reads are excluded from the phases but not from the wall time.
-    totals.wall = start.elapsed();
-    Ok((totals, results))
+    // Includes the exit-stat reads the phases leave out.
+    Ok((samples, steady_start.elapsed()))
 }
 
-fn add_exits(sum: &mut ExitStats, exits: &ExitStats) {
-    macro_rules! add {
-        ($($field:ident),*) => {$(
-            sum.$field.count += exits.$field.count;
-            sum.$field.cycles += exits.$field.cycles;
-        )*};
-    }
-    add!(
-        cpuid,
-        msr_read,
-        msr_write,
-        cr_access,
-        io_instruction,
-        ept_violation,
-        external_interrupt,
-        rdtsc,
-        rdtscp,
-        rdpmc,
-        mwait,
-        vmcall,
-        apic_access,
-        mtf,
-        xsetbv,
-        rdrand,
-        rdseed,
-        exception_nmi,
-        other
-    );
-    sum.total_run_cycles += exits.total_run_cycles;
-    sum.guest_cycles += exits.guest_cycles;
-}
+/// Prints one strategy's results and returns its execs/s after the warm-up.
+fn report(
+    strategy: Strategy,
+    samples: &[Sample],
+    steady_wall: Duration,
+    warmup: usize,
+    host_hz: f64,
+) -> f64 {
+    let (warm, steady) = samples.split_at(warmup);
+    let execs_per_sec = steady.len() as f64 / steady_wall.as_secs_f64();
+    let n = steady.len() as f64;
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let mean = |pick: fn(&Sample) -> Duration| ms(steady.iter().map(pick).sum::<Duration>()) / n;
+    let mean_cycles_ms =
+        |pick: fn(&Sample) -> u64| steady.iter().map(pick).sum::<u64>() as f64 / host_hz * 1e3 / n;
+    let mean_count = |pick: fn(&Sample) -> u64| steady.iter().map(pick).sum::<u64>() as f64 / n;
 
-fn report(strategy: Strategy, totals: &Totals, execs: usize, host_hz: f64) {
-    let per = |d: Duration| d.as_secs_f64() * 1e3 / execs as f64;
-    let cycles = |c: u64| c as f64 / host_hz * 1e3 / execs as f64;
-    let exits = &totals.exits;
+    let mut totals: Vec<Duration> = steady.iter().map(|s| s.total()).collect();
+    totals.sort();
+    let percentile = |p: f64| ms(totals[((totals.len() - 1) as f64 * p) as usize]);
+    let warm_mean = ms(warm.iter().map(|s| s.total()).sum::<Duration>()) / warm.len().max(1) as f64;
     println!(
-        "{:<9} {:7.2} execs/s  per testcase: branch {:.3} ms, run {:.3} ms ({:.3} in guest), \
-         feedback {:.3} ms, teardown {:.3} ms; {:.0} EPT violations at {} cycles, {:.0} exits in all",
+        "{:<9} {:8.2} execs/s; testcase median {:.3} ms, p99 {:.3} ms, warm-up mean {:.3} ms",
         strategy.name(),
-        execs as f64 / totals.wall.as_secs_f64(),
-        per(totals.branch),
-        per(totals.run),
-        cycles(exits.guest_cycles),
-        per(totals.feedback),
-        per(totals.teardown),
-        exits.ept_violation.count as f64 / execs as f64,
-        exits.ept_violation.avg_cycles(),
-        exits.total_exit_count() as f64 / execs as f64,
+        execs_per_sec,
+        percentile(0.5),
+        percentile(0.99),
+        warm_mean
     );
+    println!(
+        "          mean branch {:.3} ms, run {:.3} ms ({:.3} in guest), feedback {:.3} ms, \
+         teardown {:.3} ms",
+        mean(|s| s.branch),
+        mean(|s| s.run),
+        mean_cycles_ms(|s| s.exits.guest_cycles),
+        mean(|s| s.feedback),
+        mean(|s| s.teardown),
+    );
+    println!(
+        "          {:.1} EPT violations at {:.0} cycles, {:.1} exits",
+        mean_count(|s| s.exits.ept_violation.count),
+        steady
+            .iter()
+            .map(|s| s.exits.ept_violation.cycles)
+            .sum::<u64>() as f64
+            / steady
+                .iter()
+                .map(|s| s.exits.ept_violation.count)
+                .sum::<u64>()
+                .max(1) as f64,
+        mean_count(|s| s.exits.total_exit_count()),
+    );
+
+    let mut outcomes: BTreeMap<&str, usize> = BTreeMap::new();
+    for sample in samples {
+        *outcomes.entry(&sample.observed.outcome).or_default() += 1;
+    }
+    let outcomes: Vec<String> = outcomes
+        .iter()
+        .map(|(outcome, count)| format!("{count} {outcome}"))
+        .collect();
+    println!("          outcomes: {}", outcomes.join(", "));
+    execs_per_sec
 }
 
 /// Host TSC rate, to turn exit-stat cycles into time.

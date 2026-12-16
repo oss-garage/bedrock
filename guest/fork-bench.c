@@ -4,12 +4,15 @@
 //
 // Maps a working set of FORK_BENCH_PAGES pages (a kernel command-line
 // variable, which the kernel hands to init as environment) and writes every
-// page, so the checkpoint already holds them. Each testcase is a u64 seed and
-// a u32 page count: it increments one byte in that many pseudo-random
-// working-set pages and adds each byte's old value plus one to a byte of a
-// 64KB feedback map, so a working-set page left dirty by an earlier testcase
-// changes the map. Testcases with the same seed write the same pages, so the
-// host chooses how much successive testcases overlap.
+// page, so the checkpoint already holds them. A testcase is, little-endian:
+//
+//   u64 seed          picks the pages; equal seeds write equal pages, so the
+//                     host chooses how much successive testcases overlap
+//   u32 pages         working-set pages to write one byte in
+//   u32 flags         optional, FLAG_* below
+//
+// Every byte the guest reads before writing is added to a 64KB feedback map,
+// so a page an earlier testcase left changed shows up in the map.
 
 #include <fcntl.h>
 #include <stdint.h>
@@ -26,6 +29,10 @@
 #define PAGE_SIZE 4096UL
 #define DEFAULT_PAGES 16384UL
 #define MAP_SIZE (64UL * 1024)
+
+#define FLAG_FAIL 1	// report a failure
+#define FLAG_SPIN 2	// never finish, so the host's deadline ends the testcase
+#define FLAG_SHUTDOWN 4 // shut the VM down
 
 static void die(const char *what)
 {
@@ -119,16 +126,35 @@ int main(void)
 			continue;
 		}
 		uint64_t seed;
-		uint32_t count;
+		uint32_t fields[2] = { 0 }; // pages, flags
+		size_t field_bytes = input[0] - sizeof(seed);
+		if (field_bytes > sizeof(fields))
+			field_bytes = sizeof(fields);
 		memcpy(&seed, data, sizeof(seed));
-		memcpy(&count, data + sizeof(seed), sizeof(count));
+		memcpy(fields, data + sizeof(seed), field_bytes);
 
 		uint64_t state = seed | 1;
-		for (uint32_t i = 0; i < count; i++) {
+		for (uint32_t i = 0; i < fields[0]; i++) {
 			uint64_t r = xorshift64(&state);
 			uint8_t *byte = &set[(r % pages) * PAGE_SIZE + (r >> 52)];
 			map[(r >> 20) % MAP_SIZE] += 1 + (*byte)++;
 		}
-		input[1] = VMCALL_FUZZ_STATUS_OK;
+
+		if (fields[1] & FLAG_SHUTDOWN)
+			vmcall_shutdown();
+		// No `pause`: at about 140 cycles each it would make the
+		// deadline cost far more wall time than virtual time.
+		if (fields[1] & FLAG_SPIN)
+			for (;;)
+				__asm__ volatile("" ::: "memory");
+		if (fields[1] & FLAG_FAIL) {
+			static const char message[] = "fork-bench: failure requested";
+			memcpy((uint8_t *)input + VMCALL_FUZZ_INPUT_HEADER_LEN, message,
+			       sizeof(message) - 1);
+			input[2] = sizeof(message) - 1;
+			input[1] = VMCALL_FUZZ_STATUS_FAIL;
+		} else {
+			input[1] = VMCALL_FUZZ_STATUS_OK;
+		}
 	}
 }
