@@ -12,9 +12,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 const PAGE_SIZE: usize = 4096;
 
-/// Pages [`ForkedVm::write_guest_memory`] may log between resets before a
-/// reset falls back to copying back every page.
-const HOST_WRITE_LOG_CAPACITY: usize = 512;
+/// Distinct pages [`ForkedVm::write_guest_memory`] may log between resets
+/// before a reset falls back to copying back every page.
+pub(super) const HOST_WRITE_LOG_CAPACITY: usize = 512;
 
 /// IA32_VMX_EPT_VPID_CAP bit 21: EPT accessed and dirty flags supported.
 const EPT_VPID_CAP_ACCESSED_DIRTY: u64 = 1 << 21;
@@ -412,7 +412,7 @@ impl<V: VirtualMachineControlStructure, P: Page, I: InstructionCounter> ForkedVm
     /// Log a page the hypervisor wrote, for the next reset to copy back.
     fn record_host_write(&mut self, page_gpa: GuestPhysAddr) {
         let gpa = page_gpa.as_u64();
-        if self.host_writes.last() == Some(&gpa) {
+        if self.host_writes.contains(&gpa) {
             return;
         }
         // Within capacity, so the push never allocates (the caller may be in
