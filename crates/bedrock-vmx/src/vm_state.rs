@@ -1622,6 +1622,11 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
             .vmcs
             .read_natural(VmcsFieldNatural::GuestRflags)
             .unwrap_or(0);
+        // RSP lives in the VMCS; `gprs.rsp` is not synced on VM exit.
+        let rsp = self
+            .vmcs
+            .read_natural(VmcsFieldNatural::GuestRsp)
+            .unwrap_or(0);
         let fs_base = self
             .vmcs
             .read_natural(VmcsFieldNatural::GuestFsBase)
@@ -1680,7 +1685,7 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
             rcx: self.gprs.rcx,
             rdx: self.gprs.rdx,
             rbx: self.gprs.rbx,
-            rsp: self.gprs.rsp,
+            rsp,
             rbp: self.gprs.rbp,
             rsi: self.gprs.rsi,
             rdi: self.gprs.rdi,
