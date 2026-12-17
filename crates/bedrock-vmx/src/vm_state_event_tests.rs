@@ -15,6 +15,8 @@ use crate::events::{
     align_up, EventCategories, EventKind, InjectPayload, InjectSource, IoChannelPayload,
     IoChannelPhase, RandomPayload, RandomSource, EVENT_BUFFER_SIZE, EVENT_HEADER_SIZE,
 };
+use crate::exit_record::ExitRecord;
+use crate::exits::ExitReason;
 use crate::tests::MockVmContext;
 use crate::traits::VmContext;
 
@@ -340,4 +342,79 @@ fn serial_line_flush_tail_on_shutdown() {
     // A second flush is a no-op (accumulator already empty).
     assert!(ctx.state_mut().event_flush_serial_line());
     assert_eq!(ctx.state().event_buffer_len(), len);
+}
+
+/// When the buffer is full and the pending slot already holds a non-`Exit`
+/// event, a following `Exit` record is dropped. Finalizing that (dropped)
+/// record must not patch `memory_hash` / `cow_page_count` into the staged
+/// event, which would corrupt e.g. recorded randomness or I/O requests.
+#[test]
+fn exit_finalize_does_not_corrupt_staged_non_exit_event() {
+    let mut ctx = MockVmContext::new();
+    let mut eb = EventBuf::new();
+    eb.attach(&mut ctx);
+    ctx.state_mut()
+        .set_event_categories(EventCategories::SERIAL.union(EventCategories::EXIT));
+    ctx.state_mut().enable_exit_capture();
+
+    // Fill the buffer so neither record fits.
+    ctx.state_mut().event_len = EVENT_BUFFER_SIZE - 16;
+
+    // Long enough to cover the memory_hash (216..224) and cow_page_count
+    // (300..304) offsets of an ExitRecord.
+    let payload = [b'X'; 400];
+    assert!(!ctx.state_mut().event_append(EventKind::Serial, &payload));
+    assert_eq!(ctx.state().event_pending, Some(EventKind::Serial));
+
+    // The Exit record does not fit and the pending slot is taken: dropped.
+    ctx.state_mut().capture_exit(ExitReason::Cpuid, 0, true);
+    ctx.state_mut()
+        .finalize_exit_memory_hash(0xDEAD_BEEF_DEAD_BEEF, 0x7777_7777);
+
+    // The staged Serial payload is untouched...
+    assert_eq!(ctx.state().event_pending, Some(EventKind::Serial));
+    assert_eq!(ctx.state().event_pending_len, payload.len());
+    assert_eq!(
+        &ctx.state().event_pending_buf[..payload.len()],
+        &payload[..]
+    );
+
+    // ...and is re-appended intact after the drain.
+    ctx.state_mut().event_clear();
+    let len = ctx.state().event_buffer_len();
+    let bytes = eb.bytes(len);
+    let h = parse_header(bytes, 0);
+    assert_eq!(h.kind, EventKind::Serial.as_u16());
+    assert_eq!(h.len as usize, payload.len());
+    assert_eq!(
+        &bytes[EVENT_HEADER_SIZE..EVENT_HEADER_SIZE + payload.len()],
+        &payload[..]
+    );
+}
+
+/// The normal staging path still works: an `Exit` record staged in a free
+/// pending slot receives its memory hash and is re-appended with it.
+#[test]
+fn exit_finalize_patches_staged_exit_record() {
+    let mut ctx = MockVmContext::new();
+    let mut eb = EventBuf::new();
+    eb.attach(&mut ctx);
+    ctx.state_mut().set_event_categories(EventCategories::EXIT);
+    ctx.state_mut().enable_exit_capture();
+    ctx.state_mut().event_len = EVENT_BUFFER_SIZE - 16;
+
+    ctx.state_mut().capture_exit(ExitReason::Cpuid, 0, true);
+    assert_eq!(ctx.state().event_pending, Some(EventKind::Exit));
+    ctx.state_mut()
+        .finalize_exit_memory_hash(0x0123_4567_89AB_CDEF, 42);
+
+    ctx.state_mut().event_clear();
+    let len = ctx.state().event_buffer_len();
+    let bytes = eb.bytes(len);
+    let h = parse_header(bytes, 0);
+    assert_eq!(h.kind, EventKind::Exit.as_u16());
+    let mh_off = EVENT_HEADER_SIZE + core::mem::offset_of!(ExitRecord, memory_hash);
+    let cc_off = EVENT_HEADER_SIZE + core::mem::offset_of!(ExitRecord, cow_page_count);
+    assert_eq!(rd_u64(bytes, mh_off), 0x0123_4567_89AB_CDEF);
+    assert_eq!(rd_u32(bytes, cc_off), 42);
 }
