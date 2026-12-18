@@ -70,9 +70,9 @@ pub use crate::traits::{
 
 // EPT (Extended Page Tables)
 #[cfg(not(feature = "cargo"))]
-pub use crate::ept::{EptMemoryType, EptPageTable, EptPermissions, FrameAllocator};
+pub use crate::ept::{EptEntry, EptMemoryType, EptPageTable, EptPermissions, FrameAllocator};
 #[cfg(feature = "cargo")]
-pub use bedrock_ept::{EptMemoryType, EptPageTable, EptPermissions, FrameAllocator};
+pub use bedrock_ept::{EptEntry, EptMemoryType, EptPageTable, EptPermissions, FrameAllocator};
 
 // Exit handling
 #[cfg(not(feature = "cargo"))]
@@ -142,9 +142,9 @@ pub use crate::hypercalls::{
 
 // COW (Copy-on-Write) memory management
 #[cfg(not(feature = "cargo"))]
-pub use super::cow::CowPageMap;
+pub use super::cow::{CowInsertError, CowPageMap};
 #[cfg(feature = "cargo")]
-pub use crate::cow::CowPageMap;
+pub use crate::cow::{CowInsertError, CowPageMap};
 
 // VM state
 #[cfg(not(feature = "cargo"))]

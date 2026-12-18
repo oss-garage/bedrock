@@ -56,6 +56,10 @@
       # Trivial guest initramfs (boots and immediately shuts down via VMCALL)
       guestInitrd = import ./nix/trivial-initrd.nix { inherit pkgs; };
 
+      # Guest initramfs for the fork benchmark (bedrock-lab's fork_bench
+      # example): one static /init that dirties pages per testcase.
+      forkBenchInitrd = import ./nix/fork-bench-initrd.nix { inherit pkgs; };
+
       # The podman guest initramfs. One generic initrd serves every workload.
       # The workload's compose.yaml / images.tar are downloaded at boot over the
       # file-transmission hypercall (HYPERCALL_FILE_FETCH); the host serves them
@@ -105,6 +109,7 @@
         bedrock-cli = userland.bedrock-cli;
         bedrock-determinism = userland.bedrock-determinism;
         inherit podmanInitrd;
+        fork-bench-initrd = forkBenchInitrd;
         default = userland.bedrock-cli;
       };
 

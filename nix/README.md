@@ -20,6 +20,7 @@ nix run .#integration-tests     # bedrock-lab integration suite (set BEDROCK_INI
 | `guestKernel` | Linux 6.18 with determinism patches (TLB flush) + `vmlinux` |
 | `guestInitrd` | Trivial initramfs (boots, VMCALL shutdown) |
 | `podmanInitrd` | Generic podman initramfs (downloads its workload at boot) |
+| `fork-bench-initrd` | Guest for bedrock-lab's `fork_bench` example (fork vs rebranch) |
 | `bedrock-cli` | CLI for loading and running guest VMs |
 | `bedrock-determinism` | Determinism checker (multi-run comparison) |
 

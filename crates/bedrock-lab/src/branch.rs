@@ -477,6 +477,12 @@ impl Branch {
         self.input_server.capacity(vm).map_err(LabError::from)
     }
 
+    /// Exit counts and host cycles spent handling them since this branch's VM
+    /// was forked or last rebranched.
+    pub fn exit_stats(&self) -> Result<bedrock_vm::ExitStats> {
+        Ok(self.vm().get_exit_stats()?)
+    }
+
     /// Every distinct registered feedback-buffer id, in order of first slot.
     /// Issues one ioctl per slot.
     pub fn feedback_buffer_ids(&self) -> Result<Vec<Vec<u8>>> {
@@ -824,6 +830,11 @@ impl Branch {
             exit_code: bedrock_vm::io_channel::exit_code_from_wait_status(r.exit_code),
             output,
         })
+    }
+
+    /// Consume this branch, keeping its VM for [`Checkpoint::rebranch`].
+    pub(crate) fn into_vm(mut self) -> Vm {
+        self.vm.take().expect("Branch.vm taken")
     }
 
     /// Consume this branch into an immutable [`Checkpoint`] whose VM becomes
