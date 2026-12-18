@@ -1405,6 +1405,9 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
         let tsc = self.emulated_tsc;
         let real_tsc = rdtsc();
         let payload_off = self.event_len + EVENT_HEADER_SIZE;
+        // `event_write` returns false both when it stages this record and when
+        // it drops it because another event already occupies the pending slot.
+        let slot_was_free = self.event_pending.is_none();
         // SAFETY: forwarded from this function's contract.
         let fit = unsafe {
             self.event_write(
@@ -1418,11 +1421,15 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
                 0,
             )
         };
-        self.pending_exit_loc = Some(if fit {
-            ExitLoc::Buffer(payload_off)
+        self.pending_exit_loc = if fit {
+            Some(ExitLoc::Buffer(payload_off))
+        } else if slot_was_free {
+            Some(ExitLoc::Pending)
         } else {
-            ExitLoc::Pending
-        });
+            // Dropped: the pending slot holds some other event, which must not
+            // be patched by `finalize_exit_memory_hash`.
+            None
+        };
     }
 
     /// Patch `memory_hash` and `cow_page_count` into the last emitted `Exit`
@@ -1442,7 +1449,14 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
                 None => return,
             },
             // Patch the staged copy so the re-appended record carries the hash.
-            ExitLoc::Pending => self.event_pending_buf.as_mut_ptr().cast::<u8>(),
+            // Only an `Exit` record may be patched here; anything else in the
+            // slot is another event's payload.
+            ExitLoc::Pending => {
+                if self.event_pending != Some(EventKind::Exit) {
+                    return;
+                }
+                self.event_pending_buf.as_mut_ptr().cast::<u8>()
+            }
         };
         // SAFETY: both fields lie within the 512-byte payload, and
         // `payload_base` is 8-aligned (aligned record + 32-byte header).
