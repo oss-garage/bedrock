@@ -126,18 +126,20 @@ pub fn handle_cpuid<C: VmContext>(ctx: &mut C) -> ExitHandlerResult {
             }
         }
         0xB | 0x1F => {
-            // Extended topology (0xB / 0x1F). EDX = x2APIC ID, which must
-            // match CPUID.01H EBX[31:24] (SDM 12.12.8.1).
-            edx = 0; // Virtual APIC ID = 0
+            // Extended topology (0xB / 0x1F) of one logical processor. The
+            // logical processor (domain type 1) and core (2) domains are always
+            // enumerated, each with a nonzero EBX[15:0] (SDM Vol. 1, Tables
+            // 21-31 and 21-32). EDX = x2APIC ID, which must match CPUID.01H
+            // EBX[31:24] (SDM 12.12.8.1).
+            eax = 0;
+            edx = 0;
             if subleaf == 0 || subleaf == 1 {
-                ebx = 0; // No logical processors at this level
-                ecx = (ecx & 0xFFFFFF00) | subleaf;
+                ebx = 1;
+                ecx = ((subleaf + 1) << 8) | subleaf;
             } else {
                 // No more levels.
-                eax = 0;
                 ebx = 0;
                 ecx = subleaf;
-                edx = 0;
             }
         }
         0x80000000 => {
