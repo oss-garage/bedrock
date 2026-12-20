@@ -62,7 +62,7 @@ let
       diskSize = 4096;
       # Share the project directory into the VM
       sharedDirectories.bedrock = {
-        source = toString ./..;
+        source = ''"''${BEDROCK_SRC:-$PWD}"'';
         target = "/home/dev/bedrock";
       };
       qemu.options = [
