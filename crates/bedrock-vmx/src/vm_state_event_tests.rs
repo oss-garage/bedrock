@@ -15,8 +15,11 @@ use crate::events::{
     align_up, EventCategories, EventKind, InjectPayload, InjectSource, IoChannelPayload,
     IoChannelPhase, RandomPayload, RandomSource, EVENT_BUFFER_SIZE, EVENT_HEADER_SIZE,
 };
+use crate::exit_record::ExitRecord;
+use crate::exits::ExitReason;
 use crate::tests::MockVmContext;
-use crate::traits::VmContext;
+use crate::traits::{VirtualMachineControlStructure, VmContext};
+use crate::VmcsFieldNatural;
 
 /// A backing buffer kept alive for the duration of a test, attached to the VM.
 struct EventBuf {
@@ -340,4 +343,38 @@ fn serial_line_flush_tail_on_shutdown() {
     // A second flush is a no-op (accumulator already empty).
     assert!(ctx.state_mut().event_flush_serial_line());
     assert_eq!(ctx.state().event_buffer_len(), len);
+}
+
+/// The guest's live RSP is the VMCS `GuestRsp` field; `gprs.rsp` is only
+/// written by `set_registers` and goes stale as soon as the guest runs. The
+/// exit record must report the live value, or determinism comparisons are
+/// blind to stack-pointer divergence.
+#[test]
+fn exit_record_reports_live_vmcs_guest_rsp() {
+    let mut ctx = MockVmContext::new();
+    let mut eb = EventBuf::new();
+    eb.attach(&mut ctx);
+    ctx.state_mut().set_event_categories(EventCategories::EXIT);
+    ctx.state_mut().enable_exit_capture();
+
+    let stale_rsp = 0x1111_2222;
+    let live_rsp = 0xffff_c900_0001_3f58;
+    ctx.state_mut().gprs.rsp = stale_rsp;
+    ctx.state()
+        .vmcs
+        .write_natural(VmcsFieldNatural::GuestRsp, live_rsp)
+        .unwrap();
+
+    ctx.state_mut().capture_exit(ExitReason::Cpuid, 0, true);
+
+    let len = ctx.state().event_buffer_len();
+    assert_eq!(
+        len,
+        EVENT_HEADER_SIZE + align_up(core::mem::size_of::<ExitRecord>(), 8)
+    );
+    let bytes = eb.bytes(len);
+    let h = parse_header(bytes, 0);
+    assert_eq!(h.kind, EventKind::Exit.as_u16());
+    let rsp_off = EVENT_HEADER_SIZE + core::mem::offset_of!(ExitRecord, rsp);
+    assert_eq!(rd_u64(bytes, rsp_off), live_rsp);
 }
