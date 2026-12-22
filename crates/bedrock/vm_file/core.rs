@@ -108,7 +108,7 @@ pub(crate) struct BedrockForkedVmFile {
     /// The forked VM with COW memory.
     pub vm: ForkedVm<RealVmcs, KernelPage, LinuxInstructionCounter>,
     /// Strong parent reference that keeps inherited memory alive.
-    _parent: ParentVmArc,
+    pub parent: ParentVmArc,
     pub vm_id: u64,
     /// Flag to detect concurrent access to RUN ioctl.
     pub running: AtomicBool,
@@ -130,7 +130,7 @@ impl BedrockForkedVmFile {
         Self {
             vm_file_type: VmFileType::Forked,
             vm,
-            _parent: parent,
+            parent,
             vm_id,
             running: AtomicBool::new(false),
             event_buffer: None,

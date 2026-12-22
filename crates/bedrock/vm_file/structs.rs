@@ -5,7 +5,7 @@
 use core::mem::MaybeUninit;
 
 use kernel::bindings;
-use kernel::ioctl::{_IOR, _IOW};
+use kernel::ioctl::{_IO, _IOR, _IOW};
 
 use super::super::vmx::registers::{
     ControlRegisters, DebugRegisters, DescriptorTableRegisters, ExtendedControlRegisters,
@@ -70,6 +70,10 @@ pub(crate) const BEDROCK_VM_GET_RANDOM_REQUEST: u32 =
 /// pending `HYPERCALL_GET_RANDOM` request.
 pub(crate) const BEDROCK_VM_SET_RANDOM_BYTES: u32 =
     _IOW::<BedrockRandomBytes>(BEDROCK_IOC_MAGIC, 15);
+
+/// Ioctl number for RESET command - rewind a forked VM to its parent's state,
+/// keeping the pages it has copied.
+pub(crate) const BEDROCK_VM_RESET: u32 = _IO(BEDROCK_IOC_MAGIC, 16);
 
 /// Mirror of `bedrock_vmx::RANDOM_REPLY_MAX`. Wire-ABI constant — keep in
 /// lockstep with the userland `RandomBytes` (in `bedrock-vm`).

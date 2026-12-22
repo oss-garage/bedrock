@@ -826,6 +826,11 @@ impl Branch {
         })
     }
 
+    /// Consume this branch, keeping its VM for [`Checkpoint::rebranch`].
+    pub(crate) fn into_vm(mut self) -> Vm {
+        self.vm.take().expect("Branch.vm taken")
+    }
+
     /// Consume this branch into an immutable [`Checkpoint`] whose VM becomes
     /// the frozen fork source; continue via [`Checkpoint::branch`].
     pub fn checkpoint(mut self) -> Result<Checkpoint> {

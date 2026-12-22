@@ -132,6 +132,45 @@ fn ept_page_table_eptp() {
 }
 
 #[test]
+fn ept_page_table_eptp_enables_accessed_dirty() {
+    let mut allocator = TestAllocator::new();
+    let mut ept: EptPageTable<TestFrame> = EptPageTable::new(&mut allocator).unwrap();
+    assert_eq!(ept.eptp() & (1 << 6), 0);
+
+    ept.enable_accessed_dirty();
+    assert!(ept.accessed_dirty_enabled());
+    assert_eq!(ept.eptp(), 0x1000 | (1 << 6) | (3 << 3) | 6);
+}
+
+#[test]
+fn ept_page_table_leaf_mut_clears_accessed_dirty() {
+    let mut allocator = TestAllocator::new();
+    let mut ept: EptPageTable<TestFrame> = EptPageTable::new(&mut allocator).unwrap();
+    let guest_phys = PhysAddr::new(0x2000);
+    ept.map_4k(
+        &mut allocator,
+        guest_phys,
+        PhysAddr::new(0xA000),
+        EptPermissions::READ_WRITE_EXECUTE,
+        EptMemoryType::WriteBack,
+    )
+    .unwrap();
+    assert!(ept.leaf_mut(&allocator, PhysAddr::new(0x3000)).is_none());
+
+    // Stand in for the processor setting the accessed and dirty flags.
+    let entry = ept.leaf_mut(&allocator, guest_phys).unwrap();
+    // SAFETY: EptEntry is a transparent u64.
+    unsafe { *core::ptr::from_mut(entry).cast::<u64>() |= (1 << 8) | (1 << 9) };
+    assert!(entry.is_dirty());
+
+    entry.clear_accessed_dirty();
+    let entry = ept.leaf_mut(&allocator, guest_phys).unwrap();
+    assert!(!entry.is_dirty());
+    assert_eq!(entry.raw() & (1 << 8), 0);
+    assert_eq!(entry.addr().as_u64(), 0xA000);
+}
+
+#[test]
 fn ept_page_table_map_4k() {
     let mut allocator = TestAllocator::new();
     let mut ept: EptPageTable<TestFrame> = EptPageTable::new(&mut allocator).unwrap();
