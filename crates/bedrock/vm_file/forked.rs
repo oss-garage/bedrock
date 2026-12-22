@@ -4,7 +4,7 @@
 //! `VmFileOps`.
 
 use core::ffi::c_int;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel::bindings;
 use kernel::sync::Arc;
@@ -14,12 +14,14 @@ use super::super::c_helpers::{
     bedrock_vma_pgoff, bedrock_vma_start,
 };
 use super::super::factory::KernelFrameAllocator;
+use super::super::instruction_counter::LinuxInstructionCounter;
 use super::super::machine::MACHINE;
 use super::super::page::{EventBuffer, PagePool, EVENT_BUFFER_SIZE};
 use super::super::vmx::traits::{Machine, Page, VmContext};
 use super::super::vmx::{CowPageMap, ForkableVm, ParentVm, VmState};
+use super::super::vmx_asm::VmxContextExt;
 use super::super::HANDLER;
-use super::core::BedrockForkedVmFile;
+use super::core::{BedrockForkedVmFile, ParentVmArc};
 use super::handlers::{self, VmFileOps};
 use super::structs::*;
 use crate::memory::GuestPhysAddr;
@@ -389,6 +391,58 @@ unsafe extern "C" fn bedrock_forked_vm_ioctl(
         }
         BEDROCK_VM_QUEUE_IO_ACTION => handlers::handle_queue_io_action(vm_file, arg),
         BEDROCK_VM_DRAIN_IO_RESPONSE => handlers::handle_drain_io_response(vm_file, arg),
+        BEDROCK_VM_RESET => handle_reset(vm_file),
         _ => -(bindings::ENOTTY as isize),
     }
+}
+
+/// Handle RESET: rewind the VM to its parent's state, keeping its copied
+/// pages (see `ForkedVm::reset_from_parent`).
+#[inline(never)]
+fn handle_reset(vm_file: &mut BedrockForkedVmFile) -> isize {
+    // Same guard as RUN, so a reset never races a run of this VM.
+    if vm_file
+        .running
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return -(bindings::EBUSY as isize);
+    }
+
+    let mut allocator = KernelFrameAllocator::new(MACHINE.kernel());
+    let exit_handler_rip = super::super::vmx::VmxContext::exit_handler_addr();
+    let instruction_counter = LinuxInstructionCounter::new();
+    let result = match &vm_file.parent {
+        ParentVmArc::Root(parent) => vm_file.vm.reset_from_parent(
+            parent.as_ref(),
+            &MACHINE,
+            &mut allocator,
+            exit_handler_rip,
+            instruction_counter,
+        ),
+        ParentVmArc::Forked(parent) => vm_file.vm.reset_from_parent(
+            parent.as_ref(),
+            &MACHINE,
+            &mut allocator,
+            exit_handler_rip,
+            instruction_counter,
+        ),
+    };
+
+    let ret = match result {
+        Ok(()) => {
+            // The rebuilt state starts with no event buffer; give it back the
+            // one this file owns, which userspace still has mapped.
+            if let Some(buffer) = vm_file.event_buffer.as_ref() {
+                vm_file.vm.state.set_event_buffer(buffer.as_ptr());
+            }
+            0
+        }
+        Err(e) => {
+            log_err!("RESET: forked VM {} failed: {:?}\n", vm_file.vm_id, e);
+            -(bindings::ENOMEM as isize)
+        }
+    };
+    vm_file.running.store(false, Ordering::Release);
+    ret
 }

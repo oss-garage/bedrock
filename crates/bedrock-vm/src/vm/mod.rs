@@ -230,6 +230,44 @@ impl Vm {
         Self::create_forked(vm_id)
     }
 
+    /// Rewind a forked VM to the state it was forked in, keeping the pages it
+    /// has copied so the next run takes fewer copy-on-write faults. Mappings
+    /// of the event buffer and of feedback buffers the parent registered stay
+    /// valid; those of buffers registered since the fork are unmapped.
+    pub fn reset(&mut self) -> io::Result<()> {
+        if !self.forked {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "only forked VMs can be reset",
+            ));
+        }
+        let ret = unsafe {
+            libc::ioctl(
+                self.fd.as_raw_fd(),
+                BEDROCK_VM_RESET as libc::c_ulong,
+                0usize,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for slot in 0..self.feedback_buffer_ptrs.len() {
+            let Some(ptr) = self.feedback_buffer_ptrs[slot] else {
+                continue;
+            };
+            if self.get_feedback_buffer_info_at(slot)?.is_none() {
+                unsafe {
+                    libc::munmap(
+                        ptr.as_ptr() as *mut libc::c_void,
+                        self.feedback_buffer_sizes[slot],
+                    );
+                }
+                self.feedback_buffer_ptrs[slot] = None;
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_forked(&self) -> bool {
         self.forked
     }

@@ -43,6 +43,11 @@ pub enum LabError {
         at: VirtTime,
         source: std::io::Error,
     },
+
+    /// [`Checkpoint::rebranch`](crate::Checkpoint::rebranch) or
+    /// [`Checkpoint::rebranch_with_input_source`](crate::Checkpoint::rebranch_with_input_source)
+    /// got a branch forked from another checkpoint.
+    ForeignBranch,
 }
 
 impl fmt::Display for LabError {
@@ -78,6 +83,9 @@ impl fmt::Display for LabError {
                 f,
                 "storing a file chunk from the guest failed at {at:?}: {source:?}"
             ),
+            Self::ForeignBranch => {
+                write!(f, "rebranch got a branch forked from another checkpoint")
+            }
         }
     }
 }
