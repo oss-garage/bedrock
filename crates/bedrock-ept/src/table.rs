@@ -22,9 +22,21 @@ pub struct EptPageTable<Frame> {
     /// All allocated EPT frames. vmalloc-backed in kernel builds since the list
     /// can outgrow contiguous kmalloc.
     frames: EptVec<Frame>,
+    /// Whether the EPTP enables accessed and dirty flags (bit 6).
+    accessed_dirty: bool,
 }
 
 impl<Frame> EptPageTable<Frame> {
+    /// A table that owns no frames, left behind when an EPT moves out of its
+    /// owner. Its EPTP is invalid, so it must never be loaded.
+    pub fn placeholder() -> Self {
+        Self {
+            pml4_phys: HostPhysAddr::new(0),
+            frames: ept_vec_with_capacity(0),
+            accessed_dirty: false,
+        }
+    }
+
     /// Create an EPT with a zeroed PML4.
     pub fn new<A: FrameAllocator<Frame = Frame>>(allocator: &mut A) -> Result<Self, A::Error> {
         let pml4_frame = allocator.allocate_frame()?;
@@ -39,14 +51,45 @@ impl<Frame> EptPageTable<Frame> {
 
         let frames = ept_vec_init(pml4_frame);
 
-        Ok(Self { pml4_phys, frames })
+        Ok(Self {
+            pml4_phys,
+            frames,
+            accessed_dirty: false,
+        })
     }
 
-    /// EPTP value for the VMCS (write-back, 4-level walk).
+    /// EPTP value for the VMCS (write-back, 4-level walk, A/D flags if
+    /// enabled).
     pub fn eptp(&self) -> u64 {
         let mem_type = 6u64; // WB
         let page_walk_len = 3u64; // 4 levels - 1
-        self.pml4_phys.as_u64() | (page_walk_len << 3) | mem_type
+        let accessed_dirty = u64::from(self.accessed_dirty) << 6;
+        self.pml4_phys.as_u64() | accessed_dirty | (page_walk_len << 3) | mem_type
+    }
+
+    /// Have the processor set leaf accessed and dirty flags (SDM Vol 3C
+    /// 29.3.5). Takes effect once the VMCS is given the new [`eptp`](Self::eptp);
+    /// guest paging-structure accesses then count as writes.
+    pub fn enable_accessed_dirty(&mut self) {
+        self.accessed_dirty = true;
+    }
+
+    pub fn accessed_dirty_enabled(&self) -> bool {
+        self.accessed_dirty
+    }
+
+    /// The present 4KB leaf entry for `guest_phys`, if mapped.
+    ///
+    /// Only uses the allocator's `phys_to_virt`.
+    pub fn leaf_mut<A: FrameAllocator>(
+        &mut self,
+        allocator: &A,
+        guest_phys: GuestPhysAddr,
+    ) -> Option<&mut EptEntry> {
+        // SAFETY: the pointer is into a PT frame this table owns, and `&mut self`
+        // makes this the only reference into the table.
+        self.leaf_ptr(allocator, guest_phys)
+            .map(|pte| unsafe { &mut *pte })
     }
 
     /// Host physical address and permissions for `gpa`, if mapped.
@@ -57,6 +100,18 @@ impl<Frame> EptPageTable<Frame> {
         allocator: &A,
         guest_phys: GuestPhysAddr,
     ) -> Option<(HostPhysAddr, EptPermissions)> {
+        // SAFETY: leaf_ptr returns a pointer to a present entry in a PT frame
+        // this table owns.
+        let pte = unsafe { &*self.leaf_ptr(allocator, guest_phys)? };
+        Some((pte.addr(), pte.permissions()))
+    }
+
+    /// Pointer to the present 4KB leaf entry for `guest_phys`, if mapped.
+    fn leaf_ptr<A: FrameAllocator>(
+        &self,
+        allocator: &A,
+        guest_phys: GuestPhysAddr,
+    ) -> Option<*mut EptEntry> {
         let guest_virt = VirtAddr::new(guest_phys.as_u64());
 
         let pml4 = allocator
@@ -98,12 +153,13 @@ impl<Frame> EptPageTable<Frame> {
             .cast_const();
         // SAFETY: pt points to a valid PT table (pde is present) and the index
         // is masked to 0..511, so the resulting pointer is within the 4KB page.
-        let pte = unsafe { &*pt.add(guest_virt.pt_index()) };
-        if !pte.is_present() {
+        let pte = unsafe { pt.add(guest_virt.pt_index()) };
+        // SAFETY: pte is in bounds of the PT frame, as above.
+        if !unsafe { &*pte }.is_present() {
             return None;
         }
 
-        Some((pte.addr(), pte.permissions()))
+        Some(pte.cast_mut())
     }
 
     /// Map a 4KB guest physical page to a host physical page.
@@ -408,6 +464,7 @@ impl<Frame> EptPageTable<Frame> {
         Ok(Self {
             pml4_phys: new_pml4_phys,
             frames,
+            accessed_dirty: false,
         })
     }
 }
